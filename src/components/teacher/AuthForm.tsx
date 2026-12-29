@@ -55,7 +55,7 @@ export function AuthForm({ mode }: { mode: 'login' | 'signup' }) {
         const { data, error } = await withTimeout(sb.auth.signUp({
           email,
           password,
-          options: { data: { display_name: name.trim() || undefined }, emailRedirectTo: `${window.location.origin}/auth/callback` },
+          options: { data: { signup_app: 'grimpan', display_name: name.trim() || undefined }, emailRedirectTo: `${window.location.origin}/auth/callback` },
         }));
         if (error) throw error;
         if (data.session) {
