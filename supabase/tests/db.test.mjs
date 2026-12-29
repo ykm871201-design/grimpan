@@ -78,14 +78,30 @@ async function submit(uid, roomId, tag) {
 }
 
 await db.exec(SUPABASE_STUBS);
+await db.exec(`
+  create function public.handle_new_user() returns trigger language plpgsql as $$
+  begin return new; end $$;
+  create trigger on_auth_user_created after insert on auth.users
+    for each row execute function public.handle_new_user();
+  insert into auth.users(id,email) values (gen_random_uuid(),'existing@example.org');
+  create table public.rooms(room_code text);
+`);
+await expectError(db.exec(schema), 'Grimpan stopped', '같은 이름의 다른 앱 테이블 감지');
+await db.exec('rollback');
+ok((await db.query("select to_regclass('public.teachers') is null as safe")).rows[0].safe, '충돌 시 부분 설치 방지');
+await db.exec('drop table public.rooms'); // 테스트용 임시 DB만 사용
+await db.exec(schema);
 await db.exec(schema);
 results.push('스키마 적용 완료');
 
+await db.exec(`insert into auth.users(id,email) values (gen_random_uuid(),'other@example.org')`);
+ok((await db.query("select count(*)::int n from public.teachers")).rows[0].n === 0, '다른 앱 가입자와 기존 가입자는 교사로 등록하지 않음');
+ok((await db.query("select count(*)::int n from pg_trigger where tgname='on_auth_user_created' and tgfoid='public.handle_new_user()'::regprocedure")).rows[0].n === 1, '다른 앱의 가입 트리거 유지');
 // --- 교사 2명 가입 (트리거로 teachers 자동 등록) ---
 const teacherA = randomUUID(), teacherB = randomUUID();
-await db.query(`insert into auth.users (id, email) values ($1,'a@school.kr'), ($2,'b@school.kr')`, [teacherA, teacherB]);
+await db.query(`insert into auth.users (id, email, raw_user_meta_data) values ($1,'a@school.kr','{"signup_app":"grimpan"}'), ($2,'b@school.kr','{"signup_app":"grimpan"}')`, [teacherA, teacherB]);
 const tcount = (await db.query(`select count(*)::int n from public.teachers`)).rows[0].n;
-ok(tcount === 2, '이메일 가입자는 teachers 에 자동 등록');
+ok(tcount === 2, '그림판 이메일 가입자만 teachers 에 자동 등록');
 
 const roomA = await asUser(teacherA, false, async (db) =>
   (await db.query(`select * from public.create_room('봄 그림 그리기', 30)`)).rows[0]);

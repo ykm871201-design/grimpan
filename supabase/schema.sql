@@ -8,8 +8,85 @@
 --   2) 쓰기(INSERT/UPDATE/DELETE)는 전부 아래 RPC 함수(security definer)로만 가능하며,
 --      함수 안에서 "교사 본인 수업방인지", "그 수업방의 참여 학생인지", "현재 단계에서 허용되는지"를 검사합니다.
 --   3) 학생 = Supabase 익명 로그인 사용자(auth.jwt() ->> 'is_anonymous' = true)
---      교사 = 이메일/비밀번호 가입자(public.teachers 에 자동 등록)
+--      교사 = 그림판 가입자(public.teachers). 다른 앱의 계정은 가져오지 않는다.
 -- =====================================================================
+
+begin;
+
+-- 다른 앱의 테이블이나 RPC가 이미 있으면 쓰기 전에 중단한다.
+do $guard$
+declare
+  upgrading boolean;
+  name_in_use text;
+begin
+  select count(*) = 6 into upgrading from (values
+    ('teachers','display_name'), ('rooms','moderation_rev'),
+    ('participants','student_number'), ('artworks','thumb_path'),
+    ('artwork_versions','artwork_id'), ('comments','author_participant_id')
+  ) expected(tbl,col)
+  where exists (select 1 from pg_attribute a
+    where a.attrelid = to_regclass('public.' || expected.tbl)
+      and a.attname = expected.col and not a.attisdropped);
+  if not upgrading then
+    select relname into name_in_use from pg_class
+      where relnamespace = 'public'::regnamespace and relname in
+      ('teachers','rooms','participants','artworks','artwork_versions','comments') limit 1;
+    if found then raise exception 'Grimpan stopped: existing relation %', name_in_use; end if;
+    select proname into name_in_use from pg_proc
+      where pronamespace = 'public'::regnamespace and proname in (
+        'is_teacher',
+        'is_room_teacher',
+        'my_participant_id',
+        'is_room_participant',
+        'get_room_by_code',
+        'join_room',
+        'submit_artwork',
+        'post_comment',
+        'assert_room_teacher',
+        'create_room',
+        'set_room_phase',
+        'update_room_settings',
+        'set_artwork_visibility',
+        'set_all_artworks_visibility',
+        'set_comment_hidden',
+        'delete_comment',
+        'release_participant',
+        'delete_room',
+        'safe_uuid',
+        'can_upload_artwork_object',
+        'can_read_artwork_object',
+        'grimpan_register_teacher'
+      ) limit 1;
+    if found then raise exception 'Grimpan stopped: existing routine %', name_in_use; end if;
+    if exists (select 1 from storage.buckets where id='artworks') or exists (
+      select 1 from pg_policy where polrelid='storage.objects'::regclass
+        and polname in ('artworks_insert','artworks_select','artworks_delete_teacher')
+    ) then raise exception 'Grimpan stopped: existing Storage objects'; end if;
+  end if;
+
+  -- 이전 그림판 트리거의 이름, 연결 함수, 본문이 모두 일치할 때만 교체한다.
+  if upgrading and exists (
+    select 1 from pg_trigger t join pg_proc p on p.oid = t.tgfoid
+    where t.tgrelid = 'auth.users'::regclass and t.tgname = 'on_auth_user_created'
+      and p.oid = to_regprocedure('public.handle_new_user()')
+      and p.prosrc = $legacy$
+begin
+  if coalesce(new.is_anonymous, false) = false then
+    insert into public.teachers (id, email, display_name)
+    values (new.id, new.email, coalesce(new.raw_user_meta_data ->> 'display_name', split_part(coalesce(new.email,''), '@', 1)))
+    on conflict (id) do nothing;
+  end if;
+  return new;
+end $legacy$
+  ) then
+    drop trigger on_auth_user_created on auth.users;
+  end if;
+  if exists (select 1 from pg_trigger where tgrelid = 'auth.users'::regclass
+             and tgname = 'grimpan_after_signup'
+             and tgfoid is distinct from to_regprocedure('public.grimpan_register_teacher()')) then
+    raise exception 'Grimpan stopped: conflicting auth trigger';
+  end if;
+end $guard$;
 
 -- gen_random_uuid() 는 PostgreSQL 13+ 기본 내장 함수입니다.
 
@@ -96,30 +173,25 @@ create index if not exists comments_room_idx on public.comments(room_id, created
 create index if not exists comments_author_idx on public.comments(author_participant_id, created_at desc);
 
 -- ---------------------------------------------------------------------
--- 2. 교사 자동 등록 (이메일 가입 시)
+-- 2. 그림판에서 이메일로 가입한 사용자만 등록 (기존 계정 보존)
 -- ---------------------------------------------------------------------
-create or replace function public.handle_new_user()
-returns trigger language plpgsql security definer set search_path = public as $$
+-- 가입 경로 구분용 표식이다. 사용자가 정할 수 있으므로 소유권 검사는 별도로 유지한다.
+create or replace function public.grimpan_register_teacher()
+returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-  if coalesce(new.is_anonymous, false) = false then
+  if new.is_anonymous is false and new.email is not null
+     and new.raw_user_meta_data ->> 'signup_app' = 'grimpan' then
     insert into public.teachers (id, email, display_name)
-    values (new.id, new.email, coalesce(new.raw_user_meta_data ->> 'display_name', split_part(coalesce(new.email,''), '@', 1)))
+    values (new.id, new.email, coalesce(new.raw_user_meta_data ->> 'display_name', split_part(new.email, '@', 1)))
     on conflict (id) do nothing;
   end if;
   return new;
 end $$;
 
-drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created
+drop trigger if exists grimpan_after_signup on auth.users;
+create trigger grimpan_after_signup
   after insert on auth.users
-  for each row execute function public.handle_new_user();
-
--- 이미 가입된 이메일 사용자 보정
-insert into public.teachers (id, email, display_name)
-select u.id, u.email, split_part(coalesce(u.email,''), '@', 1)
-from auth.users u
-where coalesce(u.is_anonymous, false) = false
-on conflict (id) do nothing;
+  for each row execute function public.grimpan_register_teacher();
 
 -- ---------------------------------------------------------------------
 -- 3. 권한 검사 도우미 함수 (RLS 재귀 방지를 위해 security definer)
@@ -531,7 +603,7 @@ begin
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
 end $$;
-revoke all on function public.handle_new_user() from public, anon, authenticated;
+revoke all on function public.grimpan_register_teacher() from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------
 -- 7. Storage (비공개 버킷 + 접근 정책)
@@ -539,11 +611,16 @@ revoke all on function public.handle_new_user() from public, anon, authenticated
 -- ---------------------------------------------------------------------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('artworks', 'artworks', false, 3145728, array['image/jpeg','image/png','image/webp'])
-on conflict (id) do update
-  set public = false, file_size_limit = 3145728, allowed_mime_types = array['image/jpeg','image/png','image/webp'];
+on conflict (id) do nothing;
+do $$
+begin
+  if exists (select 1 from storage.buckets where id = 'artworks' and public is not false) then
+    raise exception 'Grimpan requires a private artworks bucket';
+  end if;
+end $$;
 
 create or replace function public.safe_uuid(p text)
-returns uuid language plpgsql immutable as $$
+returns uuid language plpgsql immutable set search_path = pg_catalog as $
 begin
   return p::uuid;
 exception when others then
@@ -583,6 +660,8 @@ begin
   ) and public.is_room_participant(v_room);
 end $$;
 
+revoke all on function public.safe_uuid(text) from public, anon;
+grant execute on function public.safe_uuid(text) to authenticated;
 revoke all on function public.can_upload_artwork_object(text), public.can_read_artwork_object(text) from public, anon;
 grant execute on function public.can_upload_artwork_object(text), public.can_read_artwork_object(text) to authenticated;
 
@@ -621,3 +700,5 @@ begin
     end if;
   end loop;
 end $$;
+
+commit;
