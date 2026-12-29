@@ -1,0 +1,17 @@
+name: Isolated database checks
+on: [push]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: git show HEAD^:supabase/schema.sql > /tmp/legacy.sql
+      - run: GRIMPAN_OLD_SCHEMA=/tmp/legacy.sql npm run test:db
+      - run: npm run typecheck

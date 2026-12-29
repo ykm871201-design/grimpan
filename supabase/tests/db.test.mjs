@@ -78,14 +78,30 @@ async function submit(uid, roomId, tag) {
 }
 
 await db.exec(SUPABASE_STUBS);
+await db.exec(`
+  create function public.handle_new_user() returns trigger language plpgsql as $$
+  begin return new; end $$;
+  create trigger on_auth_user_created after insert on auth.users
+    for each row execute function public.handle_new_user();
+  insert into auth.users(id,email) values (gen_random_uuid(),'existing@example.org');
+  create table public.rooms(room_code text);
+`);
+await expectError(db.exec(schema), 'Grimpan stopped', '같은 이름의 다른 앱 테이블 감지');
+await db.exec('rollback');
+ok((await db.query("select to_regclass('public.teachers') is null as safe")).rows[0].safe, '충돌 시 부분 설치 방지');
+await db.exec('drop table public.rooms'); // 테스트용 임시 DB만 사용
+await db.exec(schema);
 await db.exec(schema);
 results.push('스키마 적용 완료');
 
+await db.exec(`insert into auth.users(id,email) values (gen_random_uuid(),'other@example.org')`);
+ok((await db.query("select count(*)::int n from public.teachers")).rows[0].n === 0, '다른 앱 가입자와 기존 가입자는 교사로 등록하지 않음');
+ok((await db.query("select count(*)::int n from pg_trigger where tgname='on_auth_user_created' and tgfoid='public.handle_new_user()'::regprocedure")).rows[0].n === 1, '다른 앱의 가입 트리거 유지');
 // --- 교사 2명 가입 (트리거로 teachers 자동 등록) ---
 const teacherA = randomUUID(), teacherB = randomUUID();
-await db.query(`insert into auth.users (id, email) values ($1,'a@school.kr'), ($2,'b@school.kr')`, [teacherA, teacherB]);
+await db.query(`insert into auth.users (id, email, raw_user_meta_data) values ($1,'a@school.kr','{"signup_app":"grimpan"}'), ($2,'b@school.kr','{"signup_app":"grimpan"}')`, [teacherA, teacherB]);
 const tcount = (await db.query(`select count(*)::int n from public.teachers`)).rows[0].n;
-ok(tcount === 2, '이메일 가입자는 teachers 에 자동 등록');
+ok(tcount === 2, '그림판 이메일 가입자만 teachers 에 자동 등록');
 
 const roomA = await asUser(teacherA, false, async (db) =>
   (await db.query(`select * from public.create_room('봄 그림 그리기', 30)`)).rows[0]);
@@ -226,6 +242,17 @@ await expectError(asUser(await newAnon(), true, (db) => db.query(`select public.
 const stillReadable = await asUser(teacherA, false, async (db) => (await db.query(`select count(*)::int n from public.comments where room_id=$1`, [roomA.id])).rows[0].n);
 ok(stillReadable > 0, '수업 종료 후에도 교사는 결과물 열람 가능');
 
+if (process.env.GRIMPAN_OLD_SCHEMA) {
+  const legacy = new PGlite();
+  await legacy.exec(SUPABASE_STUBS);
+  await legacy.exec(readFileSync(process.env.GRIMPAN_OLD_SCHEMA, 'utf8'));
+  await legacy.query("insert into auth.users(id,email) values ($1, 'first@example.org')", [teacherA]);
+  await legacy.exec(schema);
+  await legacy.query("insert into auth.users(id,email) values ($1, 'other@example.org')", [teacherB]);
+  const ids = (await legacy.query('select id from public.teachers')).rows;
+  ok(ids.length === 1 && ids[0].id === teacherA, '기존 교사를 유지하고 종전의 일괄 등록 트리거 해제');
+  await legacy.close();
+}
 console.log(results.join('\n'));
 console.log(`\n결과: ${passed}개 통과, ${failed}개 실패`);
 process.exit(failed ? 1 : 0);
