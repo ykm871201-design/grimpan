@@ -26,7 +26,7 @@ phase = closed   → 읽기 전용 게시판 + "활동이 끝났어요"
 ## 2. 데이터베이스
 
 ```
-auth.users ─┬─< teachers (교사 계정, 이메일 가입 시 트리거로 자동 생성)
+auth.users ─┬─< teachers (교사 계정, 그림판 이메일 가입 시 전용 트리거로 생성)
             │        └─< rooms (수업방: 제목, 6자리 코드, 학생 수, phase, 댓글 허용, 감상 중 재제출 허용, moderation_rev)
             │                 ├─< participants (학생: 출석번호, 별명, user_id=익명 세션)   UNIQUE(room_id, student_number), UNIQUE(room_id, user_id)
             │                 │        └── artworks (작품: 학생당 1개)                   UNIQUE(participant_id)  ← 재제출은 UPDATE

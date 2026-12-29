@@ -25,7 +25,7 @@ Next.js 15.5 (App Router, `src/`) · React 19 · TypeScript strict · Tailwind C
 ## 반드시 지킬 설계 원칙
 - **클라이언트는 테이블을 SELECT 만 한다.** 모든 쓰기는 `supabase/schema.sql` 의 `security definer` RPC 로만 하고, RPC 안에서 권한(교사 본인 수업방 / 참여 학생 본인)과 수업 단계를 검사한다. 새 쓰기 기능도 같은 방식으로 추가할 것. 화면에서 버튼을 숨기는 것으로 보호하지 않는다.
 - `service_role` 키는 쓰지 않는다. 서버 API 라우트에서도 사용자 세션으로 호출한다.
-- 학생 = Supabase 익명 사용자(`is_anonymous`), 교사 = 이메일 가입자(`public.teachers` 에 트리거로 자동 등록).
+- 학생 = Supabase 익명 사용자(`is_anonymous`), 교사 = 그림판에서 가입한 이메일 사용자(`public.teachers` 에 트리거로 자동 등록).
 - 학생 1명 = 수업방당 작품 1개 (`artworks.participant_id` UNIQUE, 재제출은 upsert). 재제출 이미지는 항상 **새 경로**로 업로드한다(캐시 방지, Storage UPDATE 정책 없음).
 - 숨김/삭제처럼 학생이 RLS 때문에 변경 이벤트를 못 받는 동작은 RPC 에서 `rooms.moderation_rev` 를 올려 학생 화면이 다시 불러오게 한다.
 - 실시간 동기화는 `src/lib/useRoomData.ts` 한 곳에서 처리한다(재연결·온라인 복귀·화면 복귀 시 전체 재조회).
@@ -33,6 +33,7 @@ Next.js 15.5 (App Router, `src/`) · React 19 · TypeScript strict · Tailwind C
 - 실명 수집 금지(출석번호 + 별명만).
 
 ## DB 변경 방법
+다른 앱과 DB·인증을 공유할 수 있다. 기존 프로젝트 공통 트리거, 역할 기본 권한, 타 앱 데이터와 사용자를 변경하지 않는다. 신규 테이블과 함수 이름 충돌 시 설치를 중단한다.
 1. `supabase/schema.sql` 을 수정한다(여러 번 실행해도 안전하게: `create or replace`, `if not exists`, `drop policy if exists`).
 2. `npm run test:db` 로 검증한다(PGlite 로 실제 SQL·RLS 실행). 새 로직에는 테스트를 추가한다.
 3. 사용자에게 Supabase **SQL Editor** 에 schema.sql 전체를 붙여넣고 Run 하도록 안내한다(자동 마이그레이션 도구 없음).
